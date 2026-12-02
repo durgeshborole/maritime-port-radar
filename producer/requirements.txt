@@ -1,0 +1,2 @@
+websockets>=13.0,<16.0
+confluent-kafka>=2.6.0

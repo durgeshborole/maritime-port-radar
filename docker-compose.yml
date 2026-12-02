@@ -1,0 +1,202 @@
+x-logging: &default-logging
+  driver: "json-file"
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+x-airflow-common: &airflow-common
+  build: ./airflow
+  image: maritime-airflow:3.4.0
+  env_file:
+    - .env
+  environment:
+    AIRFLOW__CORE__EXECUTOR: LocalExecutor
+    AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:airflow@postgres/airflow
+    AIRFLOW__CORE__EXECUTION_API_SERVER_URL: http://airflow-api-server:8080/execution/
+    AIRFLOW__API_AUTH__JWT_SECRET: ${AIRFLOW_JWT_SECRET}
+    AIRFLOW__CORE__SIMPLE_AUTH_MANAGER_USERS: "admin:ADMIN"
+    AIRFLOW__CORE__SIMPLE_AUTH_MANAGER_PASSWORDS_FILE: "/opt/airflow/config/passwords.json"
+    AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+    AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: "false"
+  volumes:
+    - ./airflow/dags:/opt/airflow/dags:ro
+    - ./airflow/logs:/opt/airflow/logs
+    - ./airflow/config/passwords.json:/opt/airflow/config/passwords.json
+  logging: *default-logging
+  networks:
+    - maritime-net
+
+services:
+  # ================= PHASE 1: KAFKA & AIS PRODUCER =================
+  kafka:
+    image: apache/kafka:4.4.0
+    container_name: maritime-kafka
+    restart: unless-stopped
+    mem_limit: 1200m
+    ports:
+      - "127.0.0.1:9092:9092"
+    environment:
+      CLUSTER_ID: "MkU3OEVBNTcwNTJENDM2Qk"
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: "broker,controller"
+      KAFKA_CONTROLLER_QUORUM_VOTERS: "1@kafka:9093"
+      KAFKA_LISTENERS: "PLAINTEXT://:19092,PLAINTEXT_HOST://:9092,CONTROLLER://:9093"
+      KAFKA_ADVERTISED_LISTENERS: "PLAINTEXT://kafka:19092,PLAINTEXT_HOST://localhost:9092"
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: "CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT"
+      KAFKA_CONTROLLER_LISTENER_NAMES: "CONTROLLER"
+      KAFKA_INTER_BROKER_LISTENER_NAME: "PLAINTEXT"
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+      KAFKA_LOG_DIRS: "/var/lib/kafka/data"
+      KAFKA_LOG_RETENTION_HOURS: 48
+      KAFKA_LOG_RETENTION_BYTES: 2147483648
+      KAFKA_HEAP_OPTS: "-Xmx512m -Xms512m"
+    volumes:
+      - kafka_data:/var/lib/kafka/data
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092 > /dev/null 2>&1"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
+    logging: *default-logging
+    networks:
+      - maritime-net
+
+  kafka-init:
+    image: apache/kafka:4.4.0
+    container_name: maritime-kafka-init
+    depends_on:
+      kafka:
+        condition: service_healthy
+    entrypoint: ["/bin/bash", "-c"]
+    command:
+      - |
+        /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:19092 --create --if-not-exists --topic ais.positions --partitions 3 --replication-factor 1
+        /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:19092 --create --if-not-exists --topic ais.ship_static --partitions 3 --replication-factor 1
+        /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:19092 --create --if-not-exists --topic ais.port_alerts --partitions 1 --replication-factor 1
+    logging: *default-logging
+    networks:
+      - maritime-net
+
+  ais-producer:
+    build: ./producer
+    container_name: maritime-ais-producer
+    restart: unless-stopped
+    mem_limit: 300m
+    depends_on:
+      kafka:
+        condition: service_healthy
+      kafka-init:
+        condition: service_completed_successfully
+    env_file:
+      - .env
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: "kafka:19092"
+      PORTS_CONFIG_PATH: "/app/config/ports_config.json"
+    volumes:
+      - ./config/ports_config.json:/app/config/ports_config.json:ro
+    logging: *default-logging
+    networks:
+      - maritime-net
+
+  # ================= PHASE 2: ALERTS & S3 PARQUET WRITER =================
+  ais-consumer:
+    build: ./consumer
+    container_name: maritime-ais-consumer
+    restart: unless-stopped
+    mem_limit: 500m
+    depends_on:
+      kafka:
+        condition: service_healthy
+      kafka-init:
+        condition: service_completed_successfully
+    env_file:
+      - .env
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: "kafka:19092"
+      PORTS_CONFIG_PATH: "/app/config/ports_config.json"
+    volumes:
+      - ./config/ports_config.json:/app/config/ports_config.json:ro
+    logging: *default-logging
+    networks:
+      - maritime-net
+
+  # ================= PHASE 2: APACHE AIRFLOW 3.4.0 =================
+  postgres:
+    image: postgres:16-alpine
+    container_name: maritime-postgres
+    restart: unless-stopped
+    mem_limit: 512m
+    environment:
+      POSTGRES_USER: airflow
+      POSTGRES_PASSWORD: airflow
+      POSTGRES_DB: airflow
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U airflow"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    logging: *default-logging
+    networks:
+      - maritime-net
+
+  airflow-init:
+    <<: *airflow-common
+    container_name: maritime-airflow-init
+    depends_on:
+      postgres:
+        condition: service_healthy
+    command: ["db", "migrate"]
+
+  airflow-api-server:
+    <<: *airflow-common
+    container_name: maritime-airflow-api
+    restart: unless-stopped
+    mem_limit: 1500m
+    ports:
+      - "8080:8080"
+    depends_on:
+      airflow-init:
+        condition: service_completed_successfully
+    command: ["api-server", "--port", "8080", "--workers", "1"]
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "http://localhost:8080/api/v2/monitor/health"]
+      interval: 20s
+      timeout: 10s
+      retries: 10
+      start_period: 30s
+
+  airflow-scheduler:
+    <<: *airflow-common
+    container_name: maritime-airflow-scheduler
+    restart: unless-stopped
+    mem_limit: 1000m
+    depends_on:
+      airflow-api-server:
+        condition: service_healthy
+    command: ["scheduler"]
+
+  airflow-dag-processor:
+    <<: *airflow-common
+    container_name: maritime-airflow-dag-processor
+    restart: unless-stopped
+    mem_limit: 600m
+    depends_on:
+      airflow-api-server:
+        condition: service_healthy
+    command: ["dag-processor"]
+
+volumes:
+  kafka_data:
+  postgres_data:
+
+networks:
+  maritime-net:
+    name: maritime-net
+    driver: bridge
